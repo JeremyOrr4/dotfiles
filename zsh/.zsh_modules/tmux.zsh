@@ -1,4 +1,14 @@
-# Automatically start one tmux session for each interactive terminal.
+# Automatically put each interactive terminal inside tmux.
+
+# Run a tmux client command. Succeeds if tmux worked, or if it ran a real
+# session for more than a second (e.g. `tmux kill-server` makes the client
+# exit with an error, but that should still drop you to plain Zsh).
+_zsh_auto_tmux_client() {
+    local -F start=$EPOCHREALTIME
+    tmux "$@" && return 0
+    (( EPOCHREALTIME - start > 1 ))
+}
+
 _zsh_auto_tmux_startup() {
     emulate -L zsh
 
@@ -7,49 +17,72 @@ _zsh_auto_tmux_startup() {
         return 0
     fi
 
-    # TMUX can be inherited by a separate terminal launched from inside tmux.
-    # Skip only when this shell's terminal is the tmux pane's actual tty.
+    # Already inside tmux (this also covers Neovim terminals opened in tmux,
+    # which have their own tty but should not start a nested tmux).
     if [[ -n "${TMUX:-}" ]]; then
-        if command -v tmux >/dev/null 2>&1 && [[ -n "${TMUX_PANE:-}" ]]; then
-            local current_tty pane_tty
-            current_tty=$(command tty 2>/dev/null)
-            pane_tty=$(tmux display-message -p -t "$TMUX_PANE" '#{pane_tty}' 2>/dev/null)
-            if [[ -n "$pane_tty" && "$pane_tty" == "$current_tty" ]]; then
-                return 0
-            fi
-        fi
-
-        # Treat inherited but stale tmux variables as an outside terminal.
-        unset TMUX TMUX_PANE
+        return 0
     fi
 
-    # Fail closed to honor the requirement that terminal shells run in tmux.
+    # Skip terminals embedded in editors.
+    if [[ -n "${NVIM:-}" || -n "${INSIDE_EMACS:-}" ]]; then
+        return 0
+    fi
+    case "${TERM_PROGRAM:-}" in
+        vscode|zed) return 0 ;;
+    esac
+
+    # Skip SSH logins: avoids tmux inside tmux when connecting from a local
+    # tmux pane. Run `tmux` by hand on the remote machine when wanted.
+    if [[ -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ]]; then
+        return 0
+    fi
+
+    # Fall back to plain Zsh instead of exiting, so a missing or broken tmux
+    # never leaves you without a working terminal.
     if ! command -v tmux >/dev/null 2>&1; then
-        print -u2 -- 'zsh: tmux is required for interactive terminals but was not found in PATH.'
-        print -u2 -- 'Install tmux, then open a new terminal.'
-        exit 127
+        print -u2 -- 'zsh: tmux not found in PATH; starting plain Zsh.'
+        return 0
     fi
 
+    zmodload zsh/datetime zsh/system 2>/dev/null
+
+    # Reuse a detached auto-created session first, so closing a terminal
+    # window doesn't leave sessions piling up forever.
+    # Several windows opening at once (e.g. Ghostty restoring windows) must
+    # not all pick the same session: under a lock, each terminal marks the
+    # session it picks with @auto_claim, and others skip fresh claims.
+    local lockfile="${TMPDIR:-/tmp}/zsh-auto-tmux-${UID}.lock" lockfd=
+    : >> "$lockfile" 2>/dev/null &&
+        zsystem flock -t 2 -f lockfd "$lockfile" 2>/dev/null
+
+    local entry attached claim name reuse=
+    for entry in ${(f)"$(tmux list-sessions -F '#{session_attached}:#{@auto_claim}:#{session_name}' 2>/dev/null)"}; do
+        attached=${entry%%:*}
+        entry=${entry#*:}
+        claim=${entry%%:*}
+        name=${entry#*:}
+        [[ "$attached" == 0 && "$name" == (default|default-<->) ]] || continue
+        (( EPOCHSECONDS - ${claim:-0} < 5 )) && continue
+        tmux set-option -t "=${name}" @auto_claim "$EPOCHSECONDS" 2>/dev/null || continue
+        reuse=$name
+        break
+    done
+
+    [[ -n "$lockfd" ]] && zsystem flock -u "$lockfd"
+
+    # Detaching (Ctrl-A, then d) intentionally returns to plain Zsh.
+    if [[ -n "$reuse" ]] && _zsh_auto_tmux_client attach-session -t "=${reuse}"; then
+        return 0
+    fi
+
+    # Otherwise create the first free name: default, default-2, default-3, ...
     local -i suffix=1
     local session_name
-
-    while true; do
+    while (( suffix <= 100 )); do
         if (( suffix == 1 )); then
             session_name='default'
         else
             session_name="default-${suffix}"
-        fi
-
-        # Creating a session connects to the existing server or starts one.
-        # If another terminal claimed this name concurrently, try the next.
-        if tmux new-session -d -s "$session_name" 2>/dev/null; then
-            # Detaching (Ctrl-A, then d) intentionally returns to plain Zsh.
-            if tmux attach-session -t "=${session_name}"; then
-                return 0
-            fi
-
-            print -u2 -- "zsh: could not attach to tmux session '${session_name}'."
-            exit 1
         fi
 
         if tmux has-session -t "=${session_name}" 2>/dev/null; then
@@ -57,8 +90,18 @@ _zsh_auto_tmux_startup() {
             continue
         fi
 
-        print -u2 -- "zsh: could not create or attach tmux session '${session_name}'."
-        print -u2 -- 'Check the tmux server and configuration, then open a new terminal.'
-        exit 1
+        # Create and attach in one step so no other terminal can grab the
+        # session between creation and attach.
+        _zsh_auto_tmux_client new-session -s "$session_name" && return 0
+
+        # Another terminal took this name at the same moment; try the next.
+        if tmux has-session -t "=${session_name}" 2>/dev/null; then
+            (( suffix++ ))
+            continue
+        fi
+        break
     done
+
+    print -u2 -- 'zsh: could not start tmux; starting plain Zsh.'
+    return 0
 }
