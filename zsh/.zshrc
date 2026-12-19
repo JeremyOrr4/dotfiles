@@ -15,8 +15,3 @@ case ":$PATH:" in
   *":$HOME/go/bin:"*) ;;
   *) export PATH="$HOME/go/bin:$PATH" ;;
 esac
-
-# Start tmux only after every module and PATH update has been loaded.
-if (( $+functions[_zsh_auto_tmux_startup] )); then
-  _zsh_auto_tmux_startup
-fi
